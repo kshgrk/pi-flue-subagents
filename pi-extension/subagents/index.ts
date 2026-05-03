@@ -43,6 +43,15 @@ import { normalizeModelHint, resolveHintedModel, type ModelHint } from "./model-
 import { buildSubagentToolArg } from "./tool-selection.ts";
 import * as lineage from "./lineage.ts";
 import { runMapReduce, type OrchestratorTrackInput } from "./orchestrate.ts";
+import {
+  prepareWorktree,
+  summarizeWorktree,
+  applyCleanup,
+  formatWorktreeLine,
+  type WorktreeHandle,
+  type WorktreeSummary,
+  type CleanupPolicy,
+} from "./worktree.ts";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Constants & types
@@ -61,6 +70,41 @@ const MapReduceTrack = Type.Object({
       "How many more levels of `mapreduce` this track is itself allowed to invoke. " +
       "Default 0 (terminal — this track cannot branch further). " +
       "Clamped to (parent_remaining - 1). Hard cap: " + String(HARD_DEPTH_CAP) + ".",
+  })),
+  agent: Type.Optional(Type.String({
+    description:
+      "Specialist role for this track. Loaded from .pi/agents/<agent>.md or ~/.pi/agent/agents/<agent>.md. " +
+      "Inherits tools, skills, deny-tools, model, and identity prompt from frontmatter. " +
+      "Use this to scope writes (e.g. 'scout' = read-only) without trusting the model to comply.",
+  })),
+  tools: Type.Optional(Type.String({
+    description:
+      "Explicit comma-separated tool whitelist (read,bash,edit,write,grep,find,ls). " +
+      "Overrides the agent's tool list. Always implicitly includes write_artifact, read_artifact, subagent_done.",
+  })),
+  isolate: Type.Optional(Type.Boolean({
+    description:
+      "When true, give this track its own git worktree on a fresh branch " +
+      "(pi/flue/<session>/<track>) forked from the current HEAD. The fork's edits/writes/bash run inside that worktree. " +
+      "After the track exits, a diff vs the base ref is included in the result. " +
+      "Cleanup policy 'auto' (default) removes worktrees that produced no commits and keeps branches that did.",
+  })),
+  cleanup: Type.Optional(Type.Union(
+    [Type.Literal("auto"), Type.Literal("always"), Type.Literal("on-success"), Type.Literal("never")],
+    {
+      description:
+        "Worktree cleanup policy when `isolate: true`. " +
+        "'auto' (default) = remove iff no commits; " +
+        "'always' = remove regardless; " +
+        "'on-success' = remove iff exit code 0; " +
+        "'never' = always keep.",
+    },
+  )),
+  branch: Type.Optional(Type.String({
+    description: "Override the branch name created for `isolate: true` (default: pi/flue/<session>/<track>).",
+  })),
+  cwd: Type.Optional(Type.String({
+    description: "Explicit cwd for the fork (relative to parent or absolute). Ignored when `isolate: true`.",
   })),
 });
 
@@ -99,6 +143,14 @@ interface SubagentResult {
   exitCode: number;
   elapsed: number;
   error?: string;
+  agent?: string;
+  worktree?: {
+    path: string;
+    branch: string;
+    baseRef: string;
+    summary: WorktreeSummary | null;
+    cleanup: { removed: boolean; branchKept: boolean; note: string };
+  };
 }
 
 interface RunningSubagent {
@@ -116,6 +168,8 @@ interface RunningSubagent {
   bytes?: number;
   forkCleanupFile?: string;
   abortController?: AbortController;
+  worktree?: WorktreeHandle;
+  agentName?: string;
 }
 
 interface LaunchSpec {
@@ -124,11 +178,14 @@ interface LaunchSpec {
   effectiveDepth: number;
   model?: string;
   modelHint?: ModelHint;
-  agent?: string;          // kept for agent-frontmatter overrides (unused by mapreduce directly)
+  agent?: string;
   systemPrompt?: string;
   skills?: string;
   tools?: string;
   cwd?: string;
+  isolate?: boolean;
+  cleanup?: CleanupPolicy;
+  branch?: string;
 }
 
 const runningSubagents = new Map<string, RunningSubagent>();
@@ -442,10 +499,33 @@ async function launchSubagent(
 
   parts.push(shellEscape(fullTask));
 
-  const rawCwd = spec.cwd ?? agentDefs?.cwd ?? null;
-  const effectiveCwd = rawCwd
-    ? (rawCwd.startsWith("/") ? rawCwd : join(process.cwd(), rawCwd))
-    : null;
+  // Resolve cwd. Isolation wins over explicit cwd: we create a git worktree
+  // and run the fork inside it so edits cannot stomp the parent checkout.
+  let worktree: WorktreeHandle | undefined;
+  let effectiveCwd: string | null;
+  if (spec.isolate) {
+    try {
+      worktree = prepareWorktree({
+        parentCwd: ctx.cwd,
+        sessionShortId: ctx.sessionManager.getSessionId().slice(0, 8) || "sess",
+        trackName: spec.name.replace(/^Fork:\s*/, ""),
+        cleanup: spec.cleanup,
+        branch: spec.branch,
+      });
+      effectiveCwd = worktree.path;
+    } catch (err) {
+      // If isolation fails the entire track must fail loudly — falling back
+      // to the shared cwd would silently re-introduce the collision risk
+      // isolation was meant to prevent.
+      lineage.markAborted(lineageId);
+      throw err;
+    }
+  } else {
+    const rawCwd = spec.cwd ?? agentDefs?.cwd ?? null;
+    effectiveCwd = rawCwd
+      ? (rawCwd.startsWith("/") ? rawCwd : join(process.cwd(), rawCwd))
+      : null;
+  }
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
@@ -463,6 +543,8 @@ async function launchSubagent(
     surface,
     startTime,
     sessionFile: subagentSessionFile,
+    worktree,
+    agentName: spec.agent,
   };
 
   runningSubagents.set(id, running);
@@ -510,12 +592,41 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
     if (exitCode === 0) lineage.markFinished(lineageId);
     else lineage.markAborted(lineageId);
 
-    return { name, task, summary, sessionFile, exitCode, elapsed };
+    let worktreeOut: SubagentResult["worktree"] | undefined;
+    if (running.worktree) {
+      const wtSummary = summarizeWorktree(running.worktree);
+      const cleanup = applyCleanup(running.worktree, wtSummary, exitCode);
+      const wtLine = formatWorktreeLine(running.worktree, wtSummary, cleanup);
+      summary = `${summary}\n\n${wtLine}`;
+      worktreeOut = {
+        path: running.worktree.path,
+        branch: running.worktree.branch,
+        baseRef: running.worktree.baseRef,
+        summary: wtSummary,
+        cleanup,
+      };
+    }
+
+    return { name, task, summary, sessionFile, exitCode, elapsed, agent: running.agentName, worktree: worktreeOut };
   } catch (err: any) {
     if (forkCleanupFile) { try { unlinkSync(forkCleanupFile); } catch {} }
     try { closeSurface(surface); } catch {}
     runningSubagents.delete(running.id);
     lineage.markAborted(lineageId);
+    // On watcher error, still try to clean the worktree per policy. Use
+    // exitCode=1 so 'on-success' keeps it for inspection.
+    let worktreeOut: SubagentResult["worktree"] | undefined;
+    if (running.worktree) {
+      const wtSummary = summarizeWorktree(running.worktree);
+      const cleanup = applyCleanup(running.worktree, wtSummary, 1);
+      worktreeOut = {
+        path: running.worktree.path,
+        branch: running.worktree.branch,
+        baseRef: running.worktree.baseRef,
+        summary: wtSummary,
+        cleanup,
+      };
+    }
 
     if (signal.aborted) {
       return {
@@ -525,6 +636,8 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
         exitCode: 1,
         elapsed: Math.floor((Date.now() - startTime) / 1000),
         error: "cancelled",
+        agent: running.agentName,
+        worktree: worktreeOut,
       };
     }
     return {
@@ -534,6 +647,8 @@ async function watchSubagent(running: RunningSubagent, signal: AbortSignal): Pro
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
+      agent: running.agentName,
+      worktree: worktreeOut,
     };
   }
 }
@@ -636,9 +751,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       "Fork the current session into parallel tracks that carry forward full conversation context. " +
       "BLOCKS until all tracks complete; returns combined results. " +
       "A single track is a context-preserving iterate. " +
-      "Per-track `depth` (default 0) grants re-branching budget to that track; capped at parent_remaining - 1. " +
-      "IMPORTANT: mapreduce does NOT create a git branch or worktree — all tracks share the same git branch and working directory. " +
-      "Commit all pending changes before calling mapreduce, and commit + push each track's work on completion to the same branch." +
+      "Per-track `depth` (default 0) grants re-branching budget to that track; capped at parent_remaining - 1.\n\n" +
+      "PER-TRACK SAFETY:\n" +
+      "  • `agent: '<name>'` scopes that track's tools/skills/identity to a role file " +
+      "(e.g. agent: 'scout' = read-only). The runtime enforces the tool whitelist; the model cannot bypass it.\n" +
+      "  • `tools: 'read,bash'` is an explicit override of the agent's tool list.\n" +
+      "  • `isolate: true` runs the track in its own git worktree on a fresh branch, so parallel tracks that edit code do not collide. " +
+      "After it finishes you receive a diff vs the base ref. Use this for any track that may write/edit when sibling tracks also write.\n" +
+      "  • Read-only tracks (agent: 'scout', 'reviewer', 'auditor', 'tester') do NOT need isolation — they can safely share the parent cwd.\n\n" +
+      "WITHOUT isolate:true, all tracks share the same git branch and working directory; commit all pending changes before calling mapreduce, and commit + push each track's work on completion." +
       (muxCliPromptSnippet() ? "\n\n" + muxCliPromptSnippet() : ""),
     parameters: MapReduceParams,
 
@@ -666,6 +787,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         name: t.name,
         prompt: t.prompt,
         depth: t.depth,
+        agent: t.agent,
+        tools: t.tools,
+        isolate: t.isolate,
+        cleanup: t.cleanup,
+        branch: t.branch,
+        cwd: t.cwd,
       }));
 
       const results = await runMapReduce<RunningSubagent>(orchTracks, signal ?? undefined, {
@@ -683,6 +810,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               effectiveDepth,
               model: params.model,
               modelHint: normalizedModelHint,
+              agent: track.agent,
+              tools: track.tools,
+              isolate: track.isolate,
+              cleanup: track.cleanup,
+              branch: track.branch,
+              cwd: track.cwd,
             },
             ctx,
           );
@@ -708,19 +841,43 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       const maxElapsed = results.reduce((max, r) => Math.max(max, r.elapsed), 0);
       const sections = results.map((r, i) => {
         const track = params.tracks[i];
+        const fullResult = r as SubagentResult;
         const status = r.exitCode === 0 ? "completed" : `FAILED (exit ${r.exitCode})`;
         const sessionRef = r.sessionFile
           ? `\nSession: ${r.sessionFile}\nResume: pi --session ${r.sessionFile}`
           : "";
         const depthTag = (track.depth ?? 0) > 0 ? ` depth=${track.depth}` : "";
-        return `## Fork: ${track.name} [${status}]${depthTag} (${formatElapsed(r.elapsed)})\n\n${r.summary || "(no output)"}${sessionRef}`;
+        const agentTag = track.agent ? ` agent=${track.agent}` : "";
+        const isolateTag = track.isolate ? " isolate" : "";
+        return `## Fork: ${track.name} [${status}]${depthTag}${agentTag}${isolateTag} (${formatElapsed(r.elapsed)})\n\n${r.summary || "(no output)"}${sessionRef}`;
       });
+
+      // Build a merge plan footer when any track was isolated.
+      const isolatedResults = results
+        .map((r, i) => ({ r: r as SubagentResult, t: params.tracks[i] }))
+        .filter((x) => x.t.isolate && x.r.worktree);
+      let mergePlan = "";
+      if (isolatedResults.length > 0) {
+        const lines = ["", "## Merge plan", ""];
+        for (const { r, t } of isolatedResults) {
+          const wt = r.worktree!;
+          const stats = wt.summary && wt.summary.filesChanged > 0
+            ? `${wt.summary.filesChanged} file(s), +${wt.summary.insertions} -${wt.summary.deletions}`
+            : "no changes";
+          if (wt.cleanup.branchKept) {
+            lines.push(`- ${t.name}: \`git merge --no-ff ${wt.branch}\`  (${stats})`);
+          } else {
+            lines.push(`- ${t.name}: ${wt.cleanup.note}`);
+          }
+        }
+        mergePlan = lines.join("\n");
+      }
 
       const header = `mapreduce completed: ${successCount}/${trackCount} succeeded. Wall time: ${formatElapsed(maxElapsed)}.${compatModeNote()}`;
       const warning = invalidModelHint
         ? `Warning: modelHint ${JSON.stringify(invalidModelHint)} is invalid; ignored. Allowed values: "frontend", "non-frontend", "fast", "reasoning".`
         : "";
-      const combined = `${header}${warning ? `\n${warning}` : ""}\n\n${sections.join("\n\n---\n\n")}`;
+      const combined = `${header}${warning ? `\n${warning}` : ""}\n\n${sections.join("\n\n---\n\n")}${mergePlan}`;
 
       return {
         content: [{ type: "text", text: combined }],
@@ -731,15 +888,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           failed: trackCount - successCount,
           elapsed: maxElapsed,
           invalidModelHint,
-          results: results.map((r, i) => ({
-            name: params.tracks[i].name,
-            task: params.tracks[i].prompt,
-            depth: params.tracks[i].depth ?? 0,
-            exitCode: r.exitCode,
-            elapsed: r.elapsed,
-            sessionFile: r.sessionFile,
-            summary: r.summary,
-          })),
+          results: results.map((r, i) => {
+            const full = r as SubagentResult;
+            return {
+              name: params.tracks[i].name,
+              task: params.tracks[i].prompt,
+              depth: params.tracks[i].depth ?? 0,
+              agent: params.tracks[i].agent,
+              isolate: params.tracks[i].isolate ?? false,
+              exitCode: r.exitCode,
+              elapsed: r.elapsed,
+              sessionFile: r.sessionFile,
+              summary: r.summary,
+              worktree: full.worktree,
+            };
+          }),
         },
       };
     },

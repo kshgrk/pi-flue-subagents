@@ -15,6 +15,18 @@ export interface OrchestratorTrackInput {
   name: string;
   prompt: string;
   depth?: number;
+  /** Per-track agent role (loads tools/skills/identity from <name>.md). */
+  agent?: string;
+  /** Explicit comma-separated tool whitelist; overrides agent.tools. */
+  tools?: string;
+  /** Run in an isolated git worktree on a fresh branch. */
+  isolate?: boolean;
+  /** Cleanup policy for the isolated worktree (default: 'auto'). */
+  cleanup?: "auto" | "always" | "on-success" | "never";
+  /** Override worktree branch name. */
+  branch?: string;
+  /** Explicit cwd for the fork (ignored when isolate is true). */
+  cwd?: string;
 }
 
 export interface OrchestratorRunningSubagent {
