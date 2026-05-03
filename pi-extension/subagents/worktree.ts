@@ -24,8 +24,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, rmdirSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 
 export type CleanupPolicy = "auto" | "always" | "on-success" | "never";
 
@@ -207,6 +207,14 @@ export function applyCleanup(
   // or modified files we don't want to ask the user about.
   tryGit(["worktree", "remove", "--force", handle.path], handle.repoRoot);
 
+  // Best-effort: prune the empty `<repo>/.pi-flue-worktrees/<session>/` and
+  // `<repo>/.pi-flue-worktrees/` directories the worktree was nested in.
+  // `rmdirSync` (non-recursive) only succeeds when the directory is empty, so
+  // sibling tracks that haven't been cleaned up yet keep their parent dir.
+  // Bounded to dirs under `<repo>/.pi-flue-worktrees/` so we can never climb
+  // out and `rmdir` something we shouldn't.
+  pruneEmptyParents(handle.path, join(handle.repoRoot, ".pi-flue-worktrees"));
+
   // Delete the branch only if it has no commits beyond base. Anything else
   // is preserved so the user can recover the work via `git checkout <branch>`.
   let branchKept = hasCommits;
@@ -221,6 +229,31 @@ export function applyCleanup(
       ? `removed worktree, kept branch ${handle.branch}`
       : `removed worktree + branch (no changes)`,
   };
+}
+
+/**
+ * Walk up from `start`, calling rmdir on each ancestor as long as it is
+ * empty AND a descendant of (or equal to) `boundary`. Stops at the first
+ * non-empty dir, the boundary itself once cleaned, or any error.
+ *
+ * Exported for tests.
+ */
+export function pruneEmptyParents(start: string, boundary: string): void {
+  let current = dirname(start);
+  // Allow climbing up to and including the boundary dir, but never above it.
+  for (let i = 0; i < 8; i++) {
+    const rel = relative(boundary, current);
+    if (rel.startsWith("..") || rel === "..") return;
+    try {
+      rmdirSync(current);
+    } catch {
+      return; // ENOTEMPTY, ENOENT, etc. — stop climbing.
+    }
+    if (current === boundary) return;
+    const parent = dirname(current);
+    if (parent === current) return; // safety net for filesystem root
+    current = parent;
+  }
 }
 
 /**
