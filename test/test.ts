@@ -866,3 +866,234 @@ describe("orchestrate.ts", () => {
     assert.equal(results.every((r) => r.exitCode === 1), true);
   });
 });
+
+// ============================================================================
+// worktree.ts
+// ============================================================================
+
+import { execFileSync } from "node:child_process";
+import { existsSync as fsExistsSync } from "node:fs";
+import {
+  safeSegment,
+  resolveRepoRoot,
+  prepareWorktree,
+  summarizeWorktree,
+  applyCleanup,
+  formatWorktreeLine,
+} from "../pi-extension/subagents/worktree.ts";
+
+function gitInit(dir: string): void {
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@test"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "test"], { cwd: dir });
+  execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "base\n");
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "base"], { cwd: dir });
+}
+
+function gitInWorktree(args: string[], cwd: string): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+describe("worktree.ts", () => {
+  describe("safeSegment", () => {
+    it("normalizes case and punctuation", () => {
+      assert.equal(safeSegment("Refactor Auth!"), "refactor-auth");
+      assert.equal(safeSegment("__weird__"), "weird");
+      assert.equal(safeSegment(""), "track");
+      assert.equal(safeSegment("a".repeat(100)).length, 40);
+    });
+  });
+
+  describe("resolveRepoRoot", () => {
+    it("returns toplevel for a git dir, null otherwise", () => {
+      const dir = createTestDir();
+      try {
+        assert.equal(resolveRepoRoot(dir), null);
+        gitInit(dir);
+        const root = resolveRepoRoot(dir);
+        assert.ok(root && root.endsWith(dir.split("/").pop()!));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("prepareWorktree", () => {
+    it("creates a fresh worktree on a new branch off HEAD", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({
+          parentCwd: dir,
+          sessionShortId: "deadbeef",
+          trackName: "Try Refactor",
+        });
+        assert.ok(fsExistsSync(wt.path));
+        assert.match(wt.branch, /^pi\/flue\/deadbeef\/try-refactor$/);
+        assert.equal(gitInWorktree(["rev-parse", "--abbrev-ref", "HEAD"], wt.path), wt.branch);
+        assert.equal(
+          gitInWorktree(["rev-parse", "HEAD"], wt.path),
+          gitInWorktree(["rev-parse", "HEAD"], dir),
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("appends a suffix when the preferred path is taken", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt1 = prepareWorktree({ parentCwd: dir, sessionShortId: "abc", trackName: "scout" });
+        const wt2 = prepareWorktree({ parentCwd: dir, sessionShortId: "abc", trackName: "scout" });
+        assert.notEqual(wt1.path, wt2.path);
+        assert.notEqual(wt1.branch, wt2.branch);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects when parent cwd is not a git repo", () => {
+      const dir = createTestDir();
+      try {
+        assert.throws(
+          () => prepareWorktree({ parentCwd: dir, sessionShortId: "x", trackName: "y" }),
+          /not inside a git working tree/,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects when the target branch already exists", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        execFileSync("git", ["branch", "pi/flue/sess/dup"], { cwd: dir });
+        assert.throws(
+          () => prepareWorktree({
+            parentCwd: dir,
+            sessionShortId: "sess",
+            trackName: "dup",
+          }),
+          /already exists/,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("summarizeWorktree + applyCleanup", () => {
+    it("reports zero changes for an untouched worktree and auto-removes it", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({ parentCwd: dir, sessionShortId: "s", trackName: "scout" });
+        const summary = summarizeWorktree(wt);
+        assert.ok(summary);
+        assert.equal(summary!.filesChanged, 0);
+        assert.equal(summary!.commits.length, 0);
+
+        const cleanup = applyCleanup(wt, summary, 0);
+        assert.equal(cleanup.removed, true);
+        assert.equal(cleanup.branchKept, false);
+        assert.equal(fsExistsSync(wt.path), false);
+        // Branch should also be gone.
+        const branches = execFileSync("git", ["branch", "--list", wt.branch], { cwd: dir, encoding: "utf8" });
+        assert.equal(branches.trim(), "");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("reports diff stats and keeps branch when the worktree has commits", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({ parentCwd: dir, sessionShortId: "s", trackName: "worker" });
+        writeFileSync(join(wt.path, "new.txt"), "hello\nworld\n");
+        execFileSync("git", ["add", "."], { cwd: wt.path });
+        execFileSync("git", ["commit", "-q", "-m", "add new"], { cwd: wt.path });
+
+        const summary = summarizeWorktree(wt);
+        assert.ok(summary);
+        assert.equal(summary!.filesChanged, 1);
+        assert.equal(summary!.insertions, 2);
+        assert.equal(summary!.commits.length, 1);
+        assert.equal(summary!.commits[0].subject, "add new");
+
+        // auto policy: commits exist → keep
+        const cleanup = applyCleanup(wt, summary, 0);
+        assert.equal(cleanup.removed, false);
+        assert.equal(cleanup.branchKept, true);
+        assert.ok(fsExistsSync(wt.path));
+
+        const line = formatWorktreeLine(wt, summary, cleanup);
+        assert.match(line, /1 file changed \(\+2 -0\)/);
+        assert.match(line, /branch pi\/flue\/s\/worker/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("'always' policy removes worktree but preserves branch when commits exist", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({
+          parentCwd: dir, sessionShortId: "s", trackName: "always",
+          cleanup: "always",
+        });
+        writeFileSync(join(wt.path, "x.txt"), "x\n");
+        execFileSync("git", ["add", "."], { cwd: wt.path });
+        execFileSync("git", ["commit", "-q", "-m", "x"], { cwd: wt.path });
+        const summary = summarizeWorktree(wt);
+        const cleanup = applyCleanup(wt, summary, 0);
+        assert.equal(cleanup.removed, true);
+        assert.equal(cleanup.branchKept, true);
+        assert.equal(fsExistsSync(wt.path), false);
+        const branches = execFileSync("git", ["branch", "--list", wt.branch], { cwd: dir, encoding: "utf8" });
+        assert.match(branches, new RegExp(wt.branch.replace(/\//g, "\\/")));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("'never' policy keeps worktree even when there are zero changes", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({
+          parentCwd: dir, sessionShortId: "s", trackName: "never",
+          cleanup: "never",
+        });
+        const summary = summarizeWorktree(wt);
+        const cleanup = applyCleanup(wt, summary, 0);
+        assert.equal(cleanup.removed, false);
+        assert.ok(fsExistsSync(wt.path));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("'on-success' policy keeps worktree on non-zero exit", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({
+          parentCwd: dir, sessionShortId: "s", trackName: "fail",
+          cleanup: "on-success",
+        });
+        const summary = summarizeWorktree(wt);
+        const cleanup = applyCleanup(wt, summary, 1);
+        assert.equal(cleanup.removed, false);
+        assert.ok(fsExistsSync(wt.path));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});

@@ -1,6 +1,14 @@
-# pi-interactive-subagents
+# pi-flue-subagents
 
-Map-reduced session forking for [pi](https://github.com/badlogic/pi-mono). A main pi session can fork itself into 1..8 parallel tracks, wait for all tracks to finish, and receive one combined result.
+Map-reduced session forking for [pi](https://github.com/badlogic/pi-mono), with **per-track agent tool scoping** and **git-worktree isolation** — inspired by [Flue](https://github.com/withastro/flue)'s sandbox + per-agent tool model.
+
+Forked from [`umgbhalla/pi-interactive-subagents`](https://github.com/umgbhalla/pi-interactive-subagents). Adds three things:
+
+- `agent: '<name>'` per track → loads tools / skills / identity from a role file (`scout`, `worker`, `reviewer`, …). The runtime enforces the tool whitelist; the model cannot bypass it.
+- `tools: 'read,bash,…'` per track → explicit override of the agent's tool list.
+- `isolate: true` per track → spins up a dedicated git worktree on a fresh branch (`pi/flue/<session>/<track>`) so two parallel writer tracks cannot stomp each other. The result includes a diff vs the base ref and a merge plan.
+
+The original mapreduce contract is preserved: forks inherit conversation context, run in parallel mux panes, and block the caller until every track finishes.
 
 https://github.com/user-attachments/assets/30adb156-cfb4-4c47-84ca-dd4aa80cba9f
 
@@ -189,23 +197,51 @@ mapreduce({
 | `tracks[].name` | string | required | Short label used in panes, widgets, and result headers. |
 | `tracks[].prompt` | string | required | Track-specific instruction. The track also inherits the parent conversation context. |
 | `tracks[].depth` | integer | `0` | How many more mapreduce levels this child may use. Clamped by the parent budget and hard-capped at 10. |
+| `tracks[].agent` | string | — | Specialist role for this track. Loaded from `.pi/agents/<name>.md` or `~/.pi/agent/agents/<name>.md`. Frontmatter `tools`, `skills`, `deny-tools`, `model*`, `thinking`, and the body (as identity prompt) are inherited. **The tool whitelist is enforced by the child pi runtime.** |
+| `tracks[].tools` | string | — | Explicit comma-separated tool whitelist (e.g. `"read,bash"`). Overrides `agent.tools`. Always implicitly includes `write_artifact`, `read_artifact`, `subagent_done`. |
+| `tracks[].isolate` | boolean | `false` | When true, the track runs in its own git worktree on a fresh branch (`pi/flue/<sessionShortId>/<safeTrackName>`) forked from the parent's `HEAD`. Required when two or more parallel tracks may write to overlapping files. |
+| `tracks[].cleanup` | `"auto"` \| `"always"` \| `"on-success"` \| `"never"` | `"auto"` | Cleanup policy for the isolated worktree. `auto` removes worktrees that produced no commits and keeps branches that did. |
+| `tracks[].branch` | string | derived | Override the branch name created for `isolate: true`. |
+| `tracks[].cwd` | string | parent cwd | Explicit cwd for the fork (relative or absolute). Ignored when `isolate: true`. |
 | `model` | string | parent/default | Model override for all tracks. |
 | `modelHint` | `"frontend"` \| `"non-frontend"` \| `"fast"` \| `"reasoning"` | — | Model-family hint for all tracks. Ignored for selection when `model` is set, but still normalized in details. |
 
 Useful patterns:
 
 ```typescript
-// Reconnaissance fan-out: read-only tracks, no recursive spawning.
+// Reconnaissance fan-out: read-only tracks via the scout role.
+// agent='scout' loads tools=[read,bash] from ~/.pi/agent/agents/scout.md —
+// the child pi process literally cannot edit/write even if the model tries.
 mapreduce({
   tracks: [
-    { name: "frontend", prompt: "Inspect the UI surface and report relevant files. Do not edit." },
-    { name: "backend", prompt: "Inspect API/data flow and report relevant files. Do not edit." },
-    { name: "tests", prompt: "Find relevant tests and verification commands. Do not edit." },
+    { name: "frontend", prompt: "Inspect the UI surface and report relevant files.", agent: "scout" },
+    { name: "backend",  prompt: "Inspect API/data flow and report relevant files.",  agent: "scout" },
+    { name: "tests",    prompt: "Find relevant tests and verification commands.",    agent: "scout" },
   ],
   modelHint: "fast",
 })
 
-// Implementation split: safe only when tracks touch partitioned files.
+// A vs B implementation race: each track gets its own worktree on its own
+// branch, so neither can stomp the other. Result includes a merge plan.
+mapreduce({
+  tracks: [
+    { name: "approach-a", prompt: "Implement feature X using strategy A.", agent: "worker", isolate: true },
+    { name: "approach-b", prompt: "Implement feature X using strategy B.", agent: "worker", isolate: true },
+  ],
+  modelHint: "reasoning",
+})
+
+// Mixed: read-only audit + isolated writer. Auditor cannot write; worker
+// cannot collide with the audit because they share no checkout.
+mapreduce({
+  tracks: [
+    { name: "audit",  prompt: "Audit auth flow for issues; output a report.", agent: "auditor" },
+    { name: "fix",    prompt: "Fix the most obvious auth issue you can identify.", agent: "worker", isolate: true },
+  ],
+})
+
+// Implementation split (legacy, no isolation): safe only when tracks
+// touch fully partitioned files.
 mapreduce({
   tracks: [
     { name: "api", prompt: "Implement only the API changes in src/api/." },
@@ -242,6 +278,99 @@ Artifacts are stored under:
 ```text
 ~/.pi/history/<project>/artifacts/<session-id>/
 ```
+
+---
+
+## Agent role files
+
+When a track sets `agent: '<name>'`, the extension loads the first match of:
+
+1. `<cwd>/.pi/agents/<name>.md`
+2. `~/.pi/agent/agents/<name>.md`
+3. `<package>/agents/<name>.md` (this repo's bundled fallbacks)
+
+The markdown frontmatter drives runtime behavior. Body becomes the identity prompt.
+
+```markdown
+---
+name: scout
+description: Read-only reconnaissance specialist.
+tools: read, bash
+spawning: false
+model: openai-codex/gpt-5.5:medium
+thinking: medium
+---
+
+# Scout
+
+You explore code. You never write. ...
+```
+
+Frontmatter keys honored:
+
+| Key | Effect on the track |
+|-----|---------------------|
+| `tools` | Comma-separated whitelist passed to the child as `pi --tools …`. Always augmented with `write_artifact`, `read_artifact`, `subagent_done`. |
+| `deny-tools` | Comma-separated tools added to the child's `PI_DENY_TOOLS` env. |
+| `spawning: false` | Adds `mapreduce` to `PI_DENY_TOOLS` so this role cannot fan out further. |
+| `skills` / `skill` | Comma-separated skills loaded into the child via `/skill:<name>` invocations. |
+| `model`, `model-frontend`, `model-non-frontend`, `model-fast`, `model-reasoning` | Per-role / per-hint model selection. |
+| `thinking` | Reasoning-effort suffix appended to the model id. |
+| `cwd` | Default cwd for the role (ignored when `isolate: true`). |
+| Body (after frontmatter) | Prepended as an identity prompt for the fork. |
+
+The canonical roles in `~/.pi/agent/agents/`:
+
+| Role | Tools | Notes |
+|------|-------|-------|
+| `scout` | `read, bash` | Reconnaissance, no writes. |
+| `reviewer` | `read, bash` | Code review, no writes. |
+| `auditor` | `read, bash` | Security/perf audit, no writes. |
+| `tester` | `read, bash` | Runs tests; cannot edit them to make them pass. |
+| `researcher` | `read, bash, write` | Web/doc research; can create artifacts but not edit code. |
+| `worker` | `read, bash, write, edit` | Full implementation. |
+| `planner` | (inherits all) | Design + decomposition. |
+
+---
+
+## Worktree isolation
+
+Set `isolate: true` on any track that may write/edit when sibling tracks also write. The extension:
+
+1. Resolves the parent's git toplevel (`git rev-parse --show-toplevel`).
+2. Creates a new branch `pi/flue/<sessionShortId>/<safeTrackName>` from `HEAD`.
+3. Calls `git worktree add -b <branch> .pi-flue-worktrees/<sessionShortId>/<safeTrack> <baseRef>`.
+4. Runs the child pi process with `cwd = <worktree path>`. All edits/writes/bash run inside it.
+5. After the track exits, runs `git diff --shortstat <baseRef>..HEAD` and `git log <baseRef>..HEAD` to summarize the work.
+6. Applies the cleanup policy.
+
+**Cleanup policy** (`cleanup` field):
+
+| Policy | Behavior |
+|--------|----------|
+| `auto` (default) | Remove worktree iff there are no commits beyond base. Keep branch iff commits exist. |
+| `always` | Remove worktree regardless. Keep branch iff commits exist. |
+| `on-success` | Remove worktree iff exit code 0. |
+| `never` | Always keep the worktree on disk. |
+
+A branch is **only auto-deleted when the worktree is being removed AND there are no commits**. Anything resembling work is preserved — you can always recover via `git checkout <branch>`.
+
+The combined `mapreduce` result includes a **Merge plan** footer when any track was isolated:
+
+```text
+## Merge plan
+
+- approach-a: `git merge --no-ff pi/flue/abc123/approach-a`  (4 file(s), +127 -33)
+- approach-b: `git merge --no-ff pi/flue/abc123/approach-b`  (3 file(s), +91 -27)
+```
+
+Isolation is required when:
+
+- Two or more tracks may edit overlapping files.
+- You are racing implementations ("try strategy A vs B").
+- A track might leave the working tree dirty before sibling tracks finish.
+
+Isolation is **not needed** for read-only tracks (`agent: 'scout' / 'reviewer' / 'auditor' / 'tester'`) — they can safely share the parent cwd.
 
 ---
 
