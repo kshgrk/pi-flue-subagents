@@ -880,6 +880,7 @@ import {
   summarizeWorktree,
   applyCleanup,
   formatWorktreeLine,
+  pruneEmptyParents,
 } from "../pi-extension/subagents/worktree.ts";
 
 function gitInit(dir: string): void {
@@ -1091,6 +1092,85 @@ describe("worktree.ts", () => {
         const cleanup = applyCleanup(wt, summary, 1);
         assert.equal(cleanup.removed, false);
         assert.ok(fsExistsSync(wt.path));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("prunes the empty <session>/ and .pi-flue-worktrees/ parent dirs after cleanup", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wt = prepareWorktree({
+          parentCwd: dir, sessionShortId: "abc123", trackName: "only",
+          cleanup: "always",
+        });
+        // No commits → 'always' policy still removes the worktree.
+        const summary = summarizeWorktree(wt);
+        applyCleanup(wt, summary, 0);
+        assert.equal(fsExistsSync(wt.path), false);
+        assert.equal(fsExistsSync(join(dir, ".pi-flue-worktrees", "abc123")), false);
+        assert.equal(fsExistsSync(join(dir, ".pi-flue-worktrees")), false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps the <session>/ parent dir when a sibling track is still present", () => {
+      const dir = createTestDir();
+      try {
+        gitInit(dir);
+        const wtA = prepareWorktree({
+          parentCwd: dir, sessionShortId: "sib", trackName: "a",
+          cleanup: "always",
+        });
+        const wtB = prepareWorktree({
+          parentCwd: dir, sessionShortId: "sib", trackName: "b",
+          cleanup: "never",
+        });
+        const sumA = summarizeWorktree(wtA);
+        applyCleanup(wtA, sumA, 0);
+        // Sibling B is still on disk, so the session parent must survive.
+        assert.equal(fsExistsSync(wtA.path), false);
+        assert.equal(fsExistsSync(wtB.path), true);
+        assert.equal(fsExistsSync(join(dir, ".pi-flue-worktrees", "sib")), true);
+        assert.equal(fsExistsSync(join(dir, ".pi-flue-worktrees")), true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("pruneEmptyParents", () => {
+    it("never climbs above the boundary", () => {
+      const dir = createTestDir();
+      try {
+        const boundary = join(dir, "keep");
+        const inner = join(boundary, "a", "b");
+        mkdirSync(inner, { recursive: true });
+        // Pretend the leaf was the path we just removed.
+        rmSync(inner, { recursive: true, force: true });
+        pruneEmptyParents(inner, boundary);
+        assert.equal(fsExistsSync(boundary), false, "boundary itself should be removed when empty");
+        assert.equal(fsExistsSync(dir), true, "parent of boundary must never be touched");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("stops at the first non-empty ancestor", () => {
+      const dir = createTestDir();
+      try {
+        const boundary = join(dir, "wt");
+        const a = join(boundary, "sess", "a");
+        const b = join(boundary, "sess", "b");
+        mkdirSync(a, { recursive: true });
+        mkdirSync(b, { recursive: true });
+        // Pretend track A's leaf was just removed; B still exists.
+        rmSync(a, { recursive: true, force: true });
+        pruneEmptyParents(a, boundary);
+        assert.equal(fsExistsSync(join(boundary, "sess")), true, "sess survives because b/ is still inside");
+        assert.equal(fsExistsSync(b), true);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
